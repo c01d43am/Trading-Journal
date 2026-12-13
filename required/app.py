@@ -1,7 +1,9 @@
 import argparse
 import json
+import os
 import re
 import secrets
+import subprocess
 import tempfile
 import threading
 import time
@@ -21,6 +23,103 @@ from backend import (
     start_backup_scheduler,
 )
 
+_FOLDER_PICKER_SCRIPT = """
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class TradingJournalWindowActivation {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+public class TradingJournalWindowOwner : System.Windows.Forms.IWin32Window {
+    private readonly IntPtr handle;
+    public IntPtr Handle { get { return handle; } }
+    public TradingJournalWindowOwner(IntPtr handle) { this.handle = handle; }
+}
+"@
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.Description = "Choose local Trading Journal data folder"
+$dialog.ShowNewFolderButton = $true
+$initial = $env:TRADING_JOURNAL_PICKER_INITIAL_DIR
+if (Test-Path -LiteralPath $initial -PathType Container) { $dialog.SelectedPath = $initial }
+$foregroundHandle = [TradingJournalWindowActivation]::GetForegroundWindow()
+if ($foregroundHandle -eq [IntPtr]::Zero) {
+    $result = $dialog.ShowDialog()
+} else {
+    $owner = New-Object TradingJournalWindowOwner -ArgumentList $foregroundHandle
+    $result = $dialog.ShowDialog($owner)
+}
+if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Write($dialog.SelectedPath) }
+"""
+
+_SAVE_FILE_PICKER_SCRIPT = """
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class TradingJournalWindowActivation {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+public class TradingJournalWindowOwner : System.Windows.Forms.IWin32Window {
+    private readonly IntPtr handle;
+    public IntPtr Handle { get { return handle; } }
+    public TradingJournalWindowOwner(IntPtr handle) { this.handle = handle; }
+}
+"@
+$dialog = New-Object System.Windows.Forms.SaveFileDialog
+$dialog.Title = "Save Trading Journal backup"
+$dialog.Filter = "Trading Journal backup (*.json)|*.json|All files (*.*)|*.*"
+$dialog.DefaultExt = "json"
+$dialog.AddExtension = $true
+$dialog.FileName = "trading-journal-backup.json"
+$initial = $env:TRADING_JOURNAL_PICKER_INITIAL_DIR
+if (Test-Path -LiteralPath $initial -PathType Container) { $dialog.InitialDirectory = $initial }
+$foregroundHandle = [TradingJournalWindowActivation]::GetForegroundWindow()
+if ($foregroundHandle -eq [IntPtr]::Zero) {
+    $result = $dialog.ShowDialog()
+} else {
+    $owner = New-Object TradingJournalWindowOwner -ArgumentList $foregroundHandle
+    $result = $dialog.ShowDialog($owner)
+}
+if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Write($dialog.FileName) }
+"""
+
+
+def _run_windows_file_picker(script: str, initial_directory: Path, title: str) -> str | None:
+    environment = os.environ.copy()
+    environment["TRADING_JOURNAL_PICKER_INITIAL_DIR"] = str(initial_directory)
+    try:
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-STA",
+                "-Command",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=600,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env=environment,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"Could not open the {title} dialog: {error}") from error
+    if result.returncode != 0:
+        detail = result.stderr.strip()
+        raise RuntimeError(
+            f"Could not open the {title} dialog."
+            if not detail
+            else f"Could not open the {title} dialog: {detail}"
+        )
+    selected = result.stdout.strip()
+    return selected or None
+
 
 def create_app(data_dir: Path | None = None, *, register_shutdown: bool = False) -> Flask:
     dashboard_dir = APP_ROOT / "dashboard-app" / "dist"
@@ -29,6 +128,9 @@ def create_app(data_dir: Path | None = None, *, register_shutdown: bool = False)
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 250 * 1024 * 1024
     backend = JournalBackend(data_dir)
+    native_picker_lock = threading.Lock()
+    dashboard_data_location_path = backend.data_root.parent / "dashboard_data_location.json"
+    dashboard_data_lock = threading.Lock()
     profile_backends: dict[str, JournalBackend] = {}
     profile_backends_lock = threading.Lock()
     profile_sessions: dict[str, str] = {}
@@ -131,6 +233,15 @@ def create_app(data_dir: Path | None = None, *, register_shutdown: bool = False)
             "/api/mode",
             "/api/backtesting-profiles",
         } and request.method == "GET":
+            return None
+        if request.endpoint in {
+            "get_dashboard_data",
+            "save_dashboard_data",
+            "delete_dashboard_data",
+            "get_dashboard_data_location",
+            "choose_dashboard_data_folder",
+            "save_dashboard_backup",
+        }:
             return None
         if request.path == "/api/backtesting-profiles" and request.method == "POST":
             return None
@@ -459,27 +570,176 @@ def create_app(data_dir: Path | None = None, *, register_shutdown: bool = False)
         config = journal_backend_for_request().save_config(request.get_json(silent=False))
         return jsonify(config)
 
+    def dashboard_data_directory() -> Path:
+        if not dashboard_data_location_path.is_file():
+            return backend.data_root
+        try:
+            value = json.loads(dashboard_data_location_path.read_text(encoding="utf-8"))
+            directory = Path(value["directory"]).expanduser()
+        except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
+            raise RuntimeError(f"Could not read the dashboard data folder setting: {error}") from error
+        if not directory.is_absolute():
+            raise RuntimeError("The dashboard data folder setting must be an absolute path.")
+        return directory
+
+    def dashboard_data_file(directory: Path | None = None) -> Path:
+        return (directory or dashboard_data_directory()) / "trading_profiles.json"
+
+    def show_local_file_picker(script: str, initial_directory: Path, title: str) -> str | None:
+        if not native_picker_lock.acquire(blocking=False):
+            raise ValueError("A local file picker is already open. Finish or cancel it before starting another.")
+        try:
+            return _run_windows_file_picker(script, initial_directory, title)
+        finally:
+            native_picker_lock.release()
+
+    @app.get("/api/dashboard-data")
+    def get_dashboard_data():
+        directory = dashboard_data_directory()
+        data_file = dashboard_data_file(directory)
+        if not data_file.is_file():
+            return jsonify(data=None, directory=str(directory))
+        if data_file.stat().st_size > 50 * 1024 * 1024:
+            raise RuntimeError("The local dashboard data file exceeds the 50 MB limit.")
+        return jsonify(data=data_file.read_text(encoding="utf-8"), directory=str(directory))
+
+    @app.put("/api/dashboard-data")
+    def save_dashboard_data():
+        payload = request.get_json(silent=False)
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), str):
+            raise ValueError("Dashboard data must be provided as a JSON string.")
+        data = payload["data"]
+        if len(data.encode("utf-8")) > 50 * 1024 * 1024:
+            raise ValueError("The local dashboard data file cannot exceed 50 MB.")
+        try:
+            json.loads(data)
+        except json.JSONDecodeError as error:
+            raise ValueError("Dashboard data must contain valid JSON.") from error
+        directory = dashboard_data_directory()
+        directory.mkdir(parents=True, exist_ok=True)
+        target = dashboard_data_file(directory)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=directory,
+                prefix=".trading_profiles_",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = Path(temporary_file.name)
+                temporary_file.write(data)
+            with dashboard_data_lock:
+                os.replace(temporary_path, target)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+        return jsonify(ok=True)
+
+    @app.delete("/api/dashboard-data")
+    def delete_dashboard_data():
+        data_file = dashboard_data_file()
+        with dashboard_data_lock:
+            data_file.unlink(missing_ok=True)
+        return jsonify(ok=True)
+
+    @app.get("/api/dashboard-data-location")
+    def get_dashboard_data_location():
+        return jsonify(directory=str(dashboard_data_directory()))
+
+    @app.post("/api/dashboard-data-folder")
+    def choose_dashboard_data_folder():
+        current_directory = dashboard_data_directory()
+        initial_directory = current_directory if current_directory.is_dir() else backend.data_root
+        selected = show_local_file_picker(
+            _FOLDER_PICKER_SCRIPT,
+            initial_directory,
+            "data folder",
+        )
+        if not selected:
+            return jsonify(directory=str(current_directory), cancelled=True)
+
+        selected_directory = Path(selected).resolve()
+        current_file = dashboard_data_file(current_directory)
+        selected_file = dashboard_data_file(selected_directory)
+        selected_directory.mkdir(parents=True, exist_ok=True)
+        if selected_file.exists() and selected_file.resolve() != current_file.resolve():
+            return jsonify(error="That folder already contains trading_profiles.json. Choose an empty folder to avoid overwriting data."), 409
+        if current_file.is_file() and selected_file.resolve() != current_file.resolve():
+            import shutil
+
+            shutil.copy2(current_file, selected_file)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=dashboard_data_location_path.parent,
+                prefix=".dashboard_data_location_",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = Path(temporary_file.name)
+                json.dump({"directory": str(selected_directory)}, temporary_file)
+            os.replace(temporary_path, dashboard_data_location_path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+        return jsonify(directory=str(selected_directory))
+
+    @app.post("/api/dashboard-backup")
+    def save_dashboard_backup():
+        payload = request.get_json(silent=False)
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), str):
+            raise ValueError("Dashboard backup data must be provided as a JSON string.")
+        data = payload["data"]
+        if len(data.encode("utf-8")) > 50 * 1024 * 1024:
+            raise ValueError("The dashboard backup cannot exceed 50 MB.")
+        try:
+            json.loads(data)
+        except json.JSONDecodeError as error:
+            raise ValueError("Dashboard backup data must contain valid JSON.") from error
+
+        selected = show_local_file_picker(
+            _SAVE_FILE_PICKER_SCRIPT,
+            dashboard_data_directory(),
+            "backup save",
+        )
+        if not selected:
+            return jsonify(cancelled=True)
+
+        destination = Path(selected).expanduser().resolve()
+        if destination.suffix.lower() != ".json":
+            destination = destination.with_suffix(".json")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=destination.parent,
+                prefix=f".{destination.stem}_",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = Path(temporary_file.name)
+                temporary_file.write(data)
+            os.replace(temporary_path, destination)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+        return jsonify(ok=True, path=str(destination))
+
     @app.post("/api/backup-folder")
     def choose_backup_folder():
-        import tkinter as tk
-        from tkinter import filedialog
-
         journal = journal_backend_for_request()
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            selected = filedialog.askdirectory(
-                parent=root,
-                initialdir=str(
-                    journal.backups_dir
-                    if journal.backups_dir.is_dir()
-                    else journal.root
-                ),
-                mustexist=True,
-                title="Choose local backup folder",
-            )
-        finally:
-            root.destroy()
+        initial_directory = journal.backups_dir if journal.backups_dir.is_dir() else journal.root
+        selected = show_local_file_picker(
+            _FOLDER_PICKER_SCRIPT,
+            initial_directory,
+            "backup folder",
+        )
         return jsonify(path=selected or None)
 
     @app.post("/api/backup")

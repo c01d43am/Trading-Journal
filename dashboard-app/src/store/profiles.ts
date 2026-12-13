@@ -1,6 +1,14 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { filterTradesForProfile, isTradeForProfilePair, isTradeWithinProfileRange } from "../data/tradeFilters";
+import {
+  getSavedDataDirectory,
+  isMissingDirectoryFile,
+  readDirectoryData,
+  saveDataDirectory,
+  writeDirectoryData,
+  type JournalDirectoryHandle,
+} from "./localDataFolder";
 import type { EquityPoint, Profile, Trade } from "../types";
 
 type ProfileMap = Record<string, Profile>;
@@ -14,6 +22,7 @@ interface ProfileStore {
   unlockedProfileId: string | null;
   saveProfile: (profile: Profile) => void;
   deleteProfile: (id: string) => void;
+  replaceData: (data: unknown) => void;
   unlockProfile: (id: string) => void;
   lockProfile: () => void;
   addTrade: (profileId: string, trade: Omit<Trade, "profileId">) => void;
@@ -148,20 +157,201 @@ function normalizeState(value: unknown): Pick<ProfileStore, "profiles" | "trades
   return { profiles, trades, equityData };
 }
 
+export function serializeProfileData(value: unknown) {
+  return JSON.stringify(normalizeState(value));
+}
+
+let profileDataPersistenceError: string | null = null;
+let profileDataWriteQueue = Promise.resolve();
+let profileDataWriteBlocked = false;
+
+class InvalidProfileDataError extends Error {}
+
+function reportProfileDataPersistenceError(error: unknown) {
+  profileDataPersistenceError = error instanceof Error ? error.message : String(error);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("trading-profile-storage-error", {
+      detail: profileDataPersistenceError,
+    }));
+  }
+}
+
+function clearProfileDataPersistenceError() {
+  profileDataPersistenceError = null;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("trading-profile-storage-error", { detail: null }));
+  }
+}
+
+export function getProfileDataPersistenceError() {
+  return profileDataPersistenceError;
+}
+
+export async function flushProfileDataPersistence() {
+  await profileDataWriteQueue;
+}
+
+export async function activateProfileDataDirectory(
+  handle: JournalDirectoryHandle,
+  value: unknown,
+) {
+  await flushProfileDataPersistence();
+  await writeDirectoryData(handle, serializeProfileData(value));
+  await saveDataDirectory(handle);
+  profileDataWriteBlocked = false;
+  clearProfileDataPersistenceError();
+}
+
+function isDashboardApiUnavailable(response: Response) {
+  return response.status === 404 || !response.headers.get("content-type")?.includes("application/json");
+}
+
+function parseProfileData(data: string, source: string) {
+  try {
+    return normalizeState(JSON.parse(data));
+  } catch (error) {
+    const detail = error instanceof Error ? ` ${error.message}` : "";
+    throw new InvalidProfileDataError(
+      `${source} could not be read.${detail} The saved data was left untouched. Restore a valid backup to continue saving.`,
+    );
+  }
+}
+
+function localProfileData(name: string) {
+  const stored = localStorage.getItem(name);
+  if (stored === null || stored.trim() === "") return null;
+  const normalized = parseProfileData(stored, "Browser-stored journal data");
+  return JSON.stringify({ state: normalized, version: 2 });
+}
+
+async function responseJson(response: Response, description: string): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    throw new Error(`${description} returned an empty or invalid response.`);
+  }
+}
+
+async function saveProfileDataRemotely(data: string) {
+  const response = await fetch("/api/dashboard-data", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ data }),
+  });
+  if (isDashboardApiUnavailable(response)) return false;
+  if (!response.ok) {
+    const body = await responseJson(response, "Saving dashboard data");
+    const message = isRecord(body) && typeof body.error === "string" ? body.error : response.statusText;
+    throw new Error(message || "Could not save dashboard data to the selected folder.");
+  }
+  clearProfileDataPersistenceError();
+  return true;
+}
+
 const profileDataStorage = {
-  getItem(name: string) {
-    const stored = localStorage.getItem(name);
-    if (stored === null) return null;
-    const normalized = normalizeState(JSON.parse(stored));
-    return JSON.stringify({ state: normalized, version: 2 });
+  async getItem(name: string) {
+    let directoryHandle: JournalDirectoryHandle | null = null;
+    try {
+      directoryHandle = await getSavedDataDirectory();
+      if (directoryHandle) {
+        let data: string;
+        try {
+          data = await readDirectoryData(directoryHandle);
+        } catch (error) {
+          if (!isMissingDirectoryFile(error)) throw error;
+          const localState = localProfileData(name);
+          if (localState === null) return null;
+          const normalized = normalizeState(JSON.parse(localState));
+          data = JSON.stringify(normalized);
+          await writeDirectoryData(directoryHandle, data);
+        }
+        const normalized = parseProfileData(data, "The selected local data file");
+        profileDataWriteBlocked = false;
+        clearProfileDataPersistenceError();
+        localStorage.setItem(name, JSON.stringify(normalized));
+        return JSON.stringify({ state: normalized, version: 2 });
+      }
+
+      const response = await fetch("/api/dashboard-data");
+      if (isDashboardApiUnavailable(response)) return localProfileData(name);
+      if (!response.ok) throw new Error(`Could not load dashboard data (${response.status}).`);
+      const body = await responseJson(response, "Loading dashboard data");
+      if (!isRecord(body) || (body.data !== null && typeof body.data !== "string")) {
+        throw new Error("The local dashboard data response is invalid.");
+      }
+      if (body.data === null) {
+        const localState = localProfileData(name);
+        if (localState === null) return null;
+        const normalized = normalizeState(JSON.parse(localState));
+        const data = JSON.stringify(normalized);
+        await saveProfileDataRemotely(data);
+        return JSON.stringify({ state: normalized, version: 2 });
+      }
+      const normalized = parseProfileData(body.data, "The selected local data file");
+      profileDataWriteBlocked = false;
+      clearProfileDataPersistenceError();
+      localStorage.setItem(name, JSON.stringify(normalized));
+      return JSON.stringify({ state: normalized, version: 2 });
+    } catch (error) {
+      if (directoryHandle) profileDataWriteBlocked = true;
+      reportProfileDataPersistenceError(error);
+      if (error instanceof InvalidProfileDataError) profileDataWriteBlocked = true;
+      try {
+        return localProfileData(name);
+      } catch (localError) {
+        profileDataWriteBlocked = true;
+        reportProfileDataPersistenceError(localError);
+        return null;
+      }
+    }
   },
   setItem(name: string, value: string) {
+    if (profileDataWriteBlocked) {
+      reportProfileDataPersistenceError(
+        new Error("Saving is paused because existing journal data could not be read. Restore a valid backup first; the original data has not been overwritten."),
+      );
+      return Promise.resolve();
+    }
     const persisted: unknown = JSON.parse(value);
     const normalized = normalizeState(persisted);
-    localStorage.setItem(name, JSON.stringify(normalized));
+    const data = JSON.stringify(normalized);
+    localStorage.setItem(name, data);
+    profileDataWriteQueue = profileDataWriteQueue.then(async () => {
+      try {
+        const directoryHandle = await getSavedDataDirectory();
+        if (directoryHandle) {
+          await writeDirectoryData(directoryHandle, data);
+        } else {
+          await saveProfileDataRemotely(data);
+        }
+        clearProfileDataPersistenceError();
+      } catch (error) {
+        reportProfileDataPersistenceError(error);
+      }
+    });
+    return profileDataWriteQueue;
   },
   removeItem(name: string) {
     localStorage.removeItem(name);
+    profileDataWriteQueue = profileDataWriteQueue.then(async () => {
+      try {
+        const directoryHandle = await getSavedDataDirectory();
+        if (directoryHandle) {
+          try {
+            await directoryHandle.removeEntry("trading_profiles.json");
+          } catch (error) {
+            if (!isMissingDirectoryFile(error)) throw error;
+          }
+          return;
+        }
+        const response = await fetch("/api/dashboard-data", { method: "DELETE" });
+        if (isDashboardApiUnavailable(response)) return;
+        if (!response.ok) throw new Error(`Could not remove local dashboard data (${response.status}).`);
+      } catch (error) {
+        reportProfileDataPersistenceError(error);
+      }
+    });
+    return profileDataWriteQueue;
   },
 };
 
@@ -231,6 +421,15 @@ export const useProfileStore = create<ProfileStore>()(
             ...(wasUnlocked ? { unlockedProfileId: null } : {}),
           };
         }),
+      replaceData: (data) => {
+        const normalized = normalizeState(data);
+        profileDataWriteBlocked = false;
+        clearProfileDataPersistenceError();
+        if (typeof sessionStorage !== "undefined") {
+          sessionStorage.removeItem("trading_unlocked_profile");
+        }
+        set({ ...normalized, unlockedProfileId: null });
+      },
       unlockProfile: (id) => {
         sessionStorage.setItem("trading_unlocked_profile", id);
         set({ unlockedProfileId: id });

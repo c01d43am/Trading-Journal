@@ -8,7 +8,6 @@ import {
   InstrumentVolumeChart,
   TradeOutcomesChart,
 } from "./PlatformCharts";
-import { TradingHistory } from "./TradingHistory";
 import { PlatformIcon } from "./platformIcons";
 import "../../platform-dashboard.css";
 
@@ -23,8 +22,6 @@ interface PropTradingDashboardProps {
   onDeleteProfile: () => void;
   trades: Trade[];
   onAddTrade: (trade: Omit<Trade, "profileId">) => void;
-  onDeleteTrade: (tradeId: string) => void;
-  onClearTrades: () => void;
 }
 
 const summaryIcons = [
@@ -276,8 +273,6 @@ export function PropTradingDashboard({
   onDeleteProfile,
   trades,
   onAddTrade,
-  onDeleteTrade,
-  onClearTrades,
 }: PropTradingDashboardProps) {
   const [dialog, setDialog] = useState<DialogKind>(null);
   const [dateRange, setDateRange] = useState<RangePreset>("Last 30 days");
@@ -476,15 +471,6 @@ export function PropTradingDashboard({
           <article className="platform-panel platform-advanced-chart-card"><div className="platform-chart-card-heading"><div><h3>Instrument volume analysis</h3><p>Total recorded position size</p></div><span className="platform-chart-caption">Lots / units</span></div><div className="platform-secondary-chart"><InstrumentVolumeChart trades={trades} /></div></article>
         </div>
       </section>
-
-      {trades.length > 0 && (
-        <TradingHistory
-          trades={trades}
-          onShare={shareDashboard}
-          onDeleteTrade={onDeleteTrade}
-          onClearTrades={onClearTrades}
-        />
-      )}
 
       <footer className="platform-footer"><span>{profile.name}</span><span><i /> Performance reflects trades saved to this profile</span></footer>
       <Journal trades={trades} addTrade={onAddTrade} />

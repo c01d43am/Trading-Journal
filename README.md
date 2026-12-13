@@ -8,6 +8,7 @@ A local-first trading journal for recording trades, reviewing performance, and k
 - Trade journal with notes, custom fields, and image attachments.
 - Automatic P&L and R-multiple calculations when P&L is not entered manually.
 - Trade history, charts, calendar, and profile-specific settings.
+- Choose a local folder for active dashboard data, plus save and restore backup files to a location you choose.
 - Local ZIP backups, validated restore with a safety backup, JSON trade import that merges without replacing existing trades, and optional Google Drive sync.
 - Local-only server; the journal is intended to be accessed from this computer.
 
@@ -29,11 +30,13 @@ python required\app.py --port 5050
 python required\app.py --no-browser
 ```
 
-On Windows, `launcher.bat` builds and opens the current React dashboard with a windowless Python runtime when available, rather than starting an older packaged interface. This requires Node.js/npm and the dashboard dependencies installed in `dashboard-app`; if Python is unavailable, the launcher uses the packaged executable. The Flask server selects an available local port, and direct dashboard URLs continue to work after refresh.
+On Windows, `launcher.bat` builds the current React dashboard only when dashboard source files are newer than the existing build, then opens it with a windowless Python runtime when available, rather than starting an older packaged interface. This requires Node.js/npm and the dashboard dependencies installed in `dashboard-app`; if Python is unavailable, the launcher uses the packaged executable. The Flask server selects an available local port, and direct dashboard URLs continue to work after refresh.
 
 ## Data and privacy
 
-Application data is stored in `%APPDATA%\TradingJournal\data\`, separately from the source code and packaged application. Profiles have separate trades, settings, images, and backups. Existing legacy data is migrated without deleting the original files.
+Application data is stored in `%APPDATA%\TradingJournal\data\`, separately from the source code and packaged application. Profiles have separate trades, settings, images, and backups. The React dashboard's active profiles and trades are stored in `trading_profiles.json` in that folder by default. From the profile list, choose **Data & backups → Choose data folder** to copy the active dashboard data to a different local folder; the old copy is kept. Use **Save backup file** or **Restore backup** to manage a portable JSON backup. Existing legacy data is migrated without deleting the original files.
+
+Dashboard data and JSON backups are plain local files and are not encrypted. Store them somewhere private and keep separate backups.
 
 To add trades from a `trades.json` file, open **Settings → Import trades JSON** in the dashboard. The app creates a safety backup, adds valid trades to the selected profile, and skips duplicate IDs. JSON imports do not include image files.
 

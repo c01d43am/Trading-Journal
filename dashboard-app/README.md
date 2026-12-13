@@ -1,6 +1,8 @@
 # Trading Dashboard
 
-A React, TypeScript, Vite, Tailwind CSS, Zustand, and React Router dashboard. Profiles are stored in browser `localStorage` under `trading_profiles`; there is no backend.
+A React, TypeScript, Vite, Tailwind CSS, Zustand, and React Router dashboard. Profiles and trades are saved in browser `localStorage` unless a data folder is selected. In Edge and Chrome, the selected folder is accessed through a browser permission and stores `trading_profiles.json` directly; the browser remembers the folder handle for later visits.
+
+On the profile list, use **Data & backups** to select a local folder for the active data file, save a JSON backup with the browser's Save As dialog, or restore a backup. Choosing a folder copies the current data there and keeps the previous copy. The browser may ask you to grant folder access again. Data files and backups are unencrypted.
 
 ## Run locally
 
